@@ -188,6 +188,10 @@ class PostgresEngine:
         with self._cursor() as cursor:
             cursor.execute(sql, params)
             rows = cursor.fetchall()
+        return self.group_rows(rows)
+
+    @staticmethod
+    def group_rows(rows):
         grouped = {}
         citation_index = {}
         for row in rows:
@@ -255,20 +259,53 @@ class PostgresEngine:
     def eligible(self, chunk_id, subject=None, section=None, native_only=False):
         return self._chunk_rows([chunk_id], subject, section, native_only).get(chunk_id)
 
+    def literal_candidates(self, query, limit, subject, section, native_only):
+        condition, filter_params = self._exists_filter(subject, section, native_only)
+        sql = (
+            "SELECT c.id, c.text FROM asir.chunks c WHERE position(%s in c.text) > 0 AND "
+            + condition
+            + " ORDER BY length(c.text), c.id LIMIT %s"
+        )
+        with self._cursor() as cursor:
+            cursor.execute(sql, [query, *filter_params, limit])
+            return cursor.fetchall()
+
+    def fts_candidates(self, expression, limit, subject, section, native_only):
+        condition, filter_params = self._exists_filter(subject, section, native_only)
+        sql = (
+            "WITH q AS (SELECT to_tsquery('simple', %s) AS query) "
+            "SELECT c.id, ts_rank('{0.1,0.2,0.5,1.0}'::float4[], c.search_vector, q.query) AS score "
+            "FROM asir.chunks c CROSS JOIN q WHERE c.search_vector @@ q.query AND "
+            + condition
+            + " ORDER BY score DESC, c.id LIMIT %s"
+        )
+        with self._cursor() as cursor:
+            cursor.execute(sql, [expression, *filter_params, limit])
+            return cursor.fetchall()
+
+
+    def vector_candidates(self, vector, limit, subject, section, native_only):
+        condition, filter_params = self._exists_filter(subject, section, native_only)
+        sql = (
+            "WITH nearest AS ("
+            " SELECT DISTINCT ON (w.chunk_id) w.chunk_id, w.char_start, w.char_end, w.tokens, "
+            " w.embedding OPERATOR(extensions.<=>) %s::extensions.vector AS distance "
+            " FROM asir.embedding_windows w JOIN asir.chunks c ON c.id = w.chunk_id "
+            " WHERE " + condition + " ORDER BY w.chunk_id, distance"
+            ") SELECT chunk_id, char_start, char_end, tokens, 1 - distance AS score "
+            "FROM nearest ORDER BY distance, chunk_id LIMIT %s"
+        )
+        literal = vector_literal(vector)
+        with self._cursor() as cursor:
+            cursor.execute(sql, [literal, *filter_params, limit])
+            return cursor.fetchall()
+
     def lexical(self, query, limit=5, subject=None, section=None, native_only=False, exact=False, *, candidates_only=False):
         if limit < 1 or limit > 100:
             raise SearchFailure("invalid_result_limit")
         terms = query_terms(query)
-        condition, filter_params = self._exists_filter(subject, section, native_only)
         if exact:
-            sql = (
-                "SELECT c.id, c.text FROM asir.chunks c WHERE position(%s in c.text) > 0 AND "
-                + condition
-                + " ORDER BY length(c.text), c.id LIMIT %s"
-            )
-            with self._cursor() as cursor:
-                cursor.execute(sql, [query, *filter_params, limit])
-                rows = cursor.fetchall()
+            rows = self.literal_candidates(query, limit, subject, section, native_only)
             mode = "literal_case_sensitive"
             results = []
             payloads = self._chunk_rows([row["id"] for row in rows], subject, section, native_only)
@@ -293,16 +330,7 @@ class PostgresEngine:
             raise SearchFailure("query_has_no_searchable_terms_use_exact")
 
         def fts(expression):
-            sql = (
-                "WITH q AS (SELECT to_tsquery('simple', %s) AS query) "
-                "SELECT c.id, ts_rank('{0.1,0.2,0.5,1.0}'::float4[], c.search_vector, q.query) AS score "
-                "FROM asir.chunks c CROSS JOIN q WHERE c.search_vector @@ q.query AND "
-                + condition
-                + " ORDER BY score DESC, c.id LIMIT %s"
-            )
-            with self._cursor() as cursor:
-                cursor.execute(sql, [expression, *filter_params, limit])
-                return cursor.fetchall()
+            return self.fts_candidates(expression, limit, subject, section, native_only)
 
         rows = fts(" & ".join(terms))
         mode = "all_terms"
@@ -357,20 +385,7 @@ class PostgresEngine:
             raise SearchFailure("invalid_result_limit")
         self.load_encoder()
         vector = self.encoder.query(query)
-        condition, filter_params = self._exists_filter(subject, section, native_only)
-        sql = (
-            "WITH nearest AS ("
-            " SELECT DISTINCT ON (w.chunk_id) w.chunk_id, w.char_start, w.char_end, w.tokens, "
-            " w.embedding OPERATOR(extensions.<=>) %s::extensions.vector AS distance "
-            " FROM asir.embedding_windows w JOIN asir.chunks c ON c.id = w.chunk_id "
-            " WHERE " + condition + " ORDER BY w.chunk_id, distance"
-            ") SELECT chunk_id, char_start, char_end, tokens, 1 - distance AS score "
-            "FROM nearest ORDER BY distance, chunk_id LIMIT %s"
-        )
-        literal = vector_literal(vector)
-        with self._cursor() as cursor:
-            cursor.execute(sql, [literal, *filter_params, limit])
-            rows = cursor.fetchall()
+        rows = self.vector_candidates(vector, limit, subject, section, native_only)
         if candidates_only:
             return [{"chunk_id": row["chunk_id"], "score": float(row["score"]), "score_kind": "cosine", "matched_window": {"char_start": row["char_start"], "char_end": row["char_end"], "tokens": row["tokens"]}} for row in rows]
         payloads = self._chunk_rows([row["chunk_id"] for row in rows], subject, section, native_only)

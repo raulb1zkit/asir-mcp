@@ -57,6 +57,8 @@ de proyecto y origen aceptan variables de entorno con valores de ejemplo
 esperan datos privados que no se publican: con este repositorio solo no se
 pueden ejecutar íntegramente.
 
+La [guía de TLS híbrido](docs/tls-hibrido.md) describe la política del origen, la ruta HTTPS opcional hacia el corpus y las pruebas que cubren cada tramo.
+
 ## Estado
 
 El servidor MCP remoto funciona detrás de Cloudflare, con búsqueda híbrida,

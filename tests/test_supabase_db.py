@@ -57,6 +57,14 @@ class ConfigTests(unittest.TestCase):
                 with self.assertRaises(DatabaseConfigError):
                     validate_config(value)
 
+    def test_database_project_can_differ_from_oauth_project(self):
+        project = "bcdefghijklmnopqrstu"
+        value = config(self.root, project_ref=project, user="asir_reader." + project)
+        self.assertEqual(validate_config(value, service=True)["project_ref"], project)
+        value["user"] = "asir_reader." + EXPECTED_PROJECT
+        with self.assertRaisesRegex(DatabaseConfigError, "wrong_user"):
+            validate_config(value, service=True)
+
     def test_control_characters_and_missing_ca_are_rejected(self):
         with self.assertRaisesRegex(DatabaseConfigError, "password"):
             validate_config(config(self.root, password="bad\nvalue"))

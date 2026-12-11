@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from scripts.import_supabase import create_schema, import_corpus
 from scripts.rag_versions import build_manifest, plan, retain_missing
-from scripts.rag_publish import (bootstrap, checks, head_version, install_schema, operation,
+from scripts.rag_publish import (_physical_ids, bootstrap, checks, head_version, install_schema, operation,
                                  publish, resolve, verify, PublishError)
 from tests.test_rag_versions import fixture, rehash_inputs
 
@@ -66,6 +66,17 @@ class PostgreSQLTests(unittest.TestCase):
         self.assertEqual(result['status'], 'unchanged')
         self.assertIsNone(operation(self.conn, 'no-change'))
         self.assertEqual(before, self.conn.execute('SELECT id,xmin::text AS xmin FROM asir.chunks ORDER BY id').fetchall())
+
+    def test_batch_physical_ids_requires_exactly_one_match_per_payload(self):
+        vectors = self.base['rows']['vectors']
+        with self.conn.cursor() as cursor:
+            ids = _physical_ids(cursor, 'vectors', vectors)
+            self.assertEqual(ids.keys(), vectors.keys())
+            self.assertEqual(len(set(ids.values())), len(vectors))
+            with self.assertRaisesRegex(PublishError, 'delta_row_missing_or_ambiguous'):
+                _physical_ids(cursor, 'vectors', {**vectors, 'missing': {}})
+            with self.assertRaisesRegex(PublishError, 'delta_row_missing_or_ambiguous'):
+                _physical_ids(cursor, 'vectors', {**vectors, 'duplicate': next(iter(vectors.values()))})
 
     def test_add_delta_keeps_ids_ordinals_and_retry(self):
         initial = self.conn.execute('SELECT id,ordinal,xmin::text AS xmin FROM asir.chunks ORDER BY id').fetchall()
@@ -292,6 +303,28 @@ class EmptySectionProjectionTests(unittest.TestCase):
         result = bootstrap(self.conn, base)
         self.assertEqual(result, base['checks'])
         verify(self.conn, base)
+
+    def test_legacy_prefix_reorders_when_only_vectors_change(self):
+        data = fixture(context='subject-section-title')
+        extra = copy.deepcopy(data['chunks'][0]['citations'][0])
+        extra['source'].update(sha256='9' * 64, url='https://example.invalid/extra', section='Unidad 2', title='Extra',
+                               resource_id='external:extra', moodle_active=True)
+        data['chunks'][0]['citations'][0]['source']['moodle_active'] = True
+        extra.update(previous_chunk_id=None, next_chunk_id=None)
+        data['chunks'][0]['citations'].append(extra)
+        base = self.prepare(data)
+        bootstrap(self.conn, base)
+        data2 = copy.deepcopy(data)
+        data2['chunks'][0]['citations'][0]['source']['moodle_active'] = False
+        data2['chunks'][0]['citations'].reverse()
+        target = build_manifest(rehash_inputs(data2), self.resource_map)
+        delta = plan(base, target)
+        self.assertEqual(delta['counts']['references']['ADD'], 0)
+        self.assertEqual(delta['counts']['references']['REMOVE'], 0)
+        self.assertGreater(delta['counts']['vectors']['ADD'], 0)
+        publish(self.conn, base, target, 'legacy-prefix-vector-only')
+        self.assertEqual(head_version(self.conn), target['version'])
+        verify(self.conn, target)
 
 
 if __name__ == '__main__':

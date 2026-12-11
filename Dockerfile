@@ -10,7 +10,7 @@ FROM python:3.14-slim@sha256:9aaa474097d094040649f2162a627c0049b408f52138d980916
 # onnxruntime necesita libgomp1; ca-certificates para TLS (pooler y JWKS).
 RUN set -eu; \
     apt-get update; \
-    apt-get install -y --no-install-recommends ca-certificates libgomp1; \
+    apt-get install -y --no-install-recommends ca-certificates curl libgomp1 openssl; \
     rm -rf /var/lib/apt/lists/*
 
 # Usuario sin privilegios equivalente al del VPS (asir 999:983 por defecto),

@@ -35,10 +35,10 @@ rm -f "$fixtures/ci-ca-key.pem" "$fixtures/ci-server.csr" "$fixtures/ci-ca.srl"
 
 cat > "$fixtures/database.json" <<JSON
 {
-  "project_ref": "${ASIR_SUPABASE_PROJECT_REF:-your-project-ref}",
+  "project_ref": "${ASIR_SUPABASE_PROJECT_REF:-abcdefghijklmnopqrst}",
   "host": "ci.pooler.supabase.com",
   "port": 6543,
-  "user": "asir_reader.${ASIR_SUPABASE_PROJECT_REF:-your-project-ref}",
+  "user": "asir_reader.${ASIR_SUPABASE_PROJECT_REF:-abcdefghijklmnopqrst}",
   "password": "$password",
   "database": "postgres",
   "sslrootcert": "/etc/asir/ci-ca.pem"

@@ -61,6 +61,13 @@ def create_server(settings=None, retriever_factory=None, token_verifier=None, au
             from supabase_db import service_config
         config = service_config(Path(os.environ.get("ASIR_DATABASE_CONFIG", ".private/asir-service-connection.json")))
         retriever_factory = lambda: PostgresRetriever(config, settings.model_dir)
+    elif retriever_factory is None and settings.backend == "https":
+        try:
+            from .corpus_https import CorpusAPI, HttpsRetriever
+        except ImportError:
+            from corpus_https import CorpusAPI, HttpsRetriever
+        api = CorpusAPI(Path(os.environ.get("ASIR_CORPUS_API_CONFIG", ".private/asir-corpus-reader.json")), "reader")
+        retriever_factory = lambda: HttpsRetriever(api, settings.model_dir)
     active_service = None
 
     @asynccontextmanager

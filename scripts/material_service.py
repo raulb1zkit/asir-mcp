@@ -52,7 +52,7 @@ class Settings:
         if not subjects or any(len(s) > 40 for s in subjects):
             raise MaterialError("invalid_server_subjects")
         backend = os.environ.get("ASIR_BACKEND", "sqlite")
-        if backend not in {"sqlite", "postgres"}:
+        if backend not in {"sqlite", "postgres", "https"}:
             raise MaterialError("invalid_server_backend")
         transport = os.environ.get("ASIR_TRANSPORT", "local_stdio")
         if not re.fullmatch(r"[a-z_]{1,40}", transport):

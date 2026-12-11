@@ -13,7 +13,7 @@ documentación de arquitectura. **No contiene**:
   fuera del control de versiones.
 - Valores operativos reales del despliegue (identificadores de proyecto,
   hosts privados, listas de acceso): los identificadores de ejemplo
-  (`your-project-ref`, `TU-PROJECT-REF`, `moodle.example.edu`) son marcadores
+  (`abcdefghijklmnopqrst`, `TU-PROJECT-REF`, `moodle.example.edu`) son marcadores
   que cada despliegue sustituye por su configuración propia mediante variables
   de entorno.
 

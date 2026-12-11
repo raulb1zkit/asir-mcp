@@ -13,7 +13,8 @@ import stat
 
 ROOT = Path(__file__).resolve().parents[1]
 PRIVATE = ROOT / ".private"
-EXPECTED_PROJECT = os.environ.get("ASIR_SUPABASE_PROJECT_REF", "your-project-ref")
+EXPECTED_PROJECT = os.environ.get("ASIR_SUPABASE_PROJECT_REF", "abcdefghijklmnopqrst")
+PROJECT_REF = re.compile(r"[a-z0-9]{20}\Z")
 DEFAULT_ADMIN_CONFIG = PRIVATE / "supabase-connection.json"
 DEFAULT_CA = PRIVATE / "supabase-ca.crt"
 POOLER_HOST = re.compile(r"[a-z0-9.-]+\.pooler\.supabase\.com\Z")
@@ -51,15 +52,15 @@ def validate_config(value, *, path=None, service=False):
         root = value.get("sslrootcert")
     except (KeyError, TypeError, ValueError):
         raise DatabaseConfigError("database_config_invalid") from None
-    if project != EXPECTED_PROJECT:
+    if not isinstance(project, str) or not PROJECT_REF.fullmatch(project):
         raise DatabaseConfigError("database_config_wrong_project")
     if not isinstance(host, str) or not POOLER_HOST.fullmatch(host):
         raise DatabaseConfigError("database_config_wrong_host")
     if port != 6543 or database != "postgres":
         raise DatabaseConfigError("database_config_wrong_endpoint")
-    if not isinstance(user, str) or not user.endswith("." + EXPECTED_PROJECT):
+    if not isinstance(user, str) or not user.endswith("." + project):
         raise DatabaseConfigError("database_config_wrong_user")
-    role = user[: -len(EXPECTED_PROJECT) - 1]
+    role = user[: -len(project) - 1]
     if not ROLE.fullmatch(role):
         raise DatabaseConfigError("database_config_wrong_role")
     if service and role == "postgres":

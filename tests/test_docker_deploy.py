@@ -89,6 +89,17 @@ class DeployTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('usa bootstrap', result.stdout)
 
+    def test_existing_local_image_can_be_used_for_deploy_recovery(self):
+        digest = 'sha256:' + 'b' * 64
+        (self.project / '.env').write_text(f'ASIR_IMAGE={digest}\n')
+        docker = self.base / 'docker'
+        docker.write_text('#!/bin/sh\n[ "$1 $2" = "image inspect" ]\n')
+        docker.chmod(0o755)
+        self.env.update(PATH=str(self.base) + ':' + os.environ['PATH'], ASIR_GHCR_TOKEN='-')
+        result = self.run_helper('deploy')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('falta el token GHCR', result.stdout)
+
     def test_bootstrap_failure_restores_real_unit_file(self):
         unit_dir = self.base / 'systemd'
         unit_dir.mkdir()
