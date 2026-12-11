@@ -38,6 +38,9 @@ guard_maintenance() {
 }
 
 valid_ref() { [[ "${1:-}" =~ ^ghcr\.io/[a-z0-9._-]+/[a-z0-9._-]+@sha256:[0-9a-f]{64}$ ]]; }
+local_image_available() {
+  [[ "${1:-}" =~ ^sha256:[0-9a-f]{64}$ ]] && docker image inspect "$1" >/dev/null 2>&1
+}
 
 current_image() { sed -n 's/^ASIR_IMAGE=//p' "$ENV_FILE" 2>/dev/null | head -1; }
 previous_image() { sed -n 's/^ASIR_IMAGE=//p' "$ENV_FILE_PREV" 2>/dev/null | head -1; }
@@ -172,7 +175,8 @@ cmd_deploy() {
   valid_ref "$ref" || die "referencia inválida: se espera ghcr.io/.../...@sha256:<64 hex>"
   [ -n "$actor" ] || die "falta el usuario de GHCR"
   prev="$(current_image || true)"
-  valid_ref "$prev" || die "primer despliegue: usa bootstrap para conservar recuperación a la unidad venv"
+  valid_ref "$prev" || local_image_available "$prev" \
+    || die "sin imagen anterior utilizable: revisa la instalación; para el primer despliegue usa bootstrap"
   pull_ref "$ref" "$actor"
   if [ "$prev" != "$ref" ]; then
     save_previous "$prev"
@@ -231,11 +235,18 @@ cmd_rollback() {
   local ref="${1:-}" actor="${2:-}" current
   guard_maintenance
   current="$(current_image)"
-  [ -n "$ref" ] || ref="$(previous_image)"
-  valid_ref "$ref" || die "referencia de retorno inválida"
-  [ -n "$actor" ] || die "falta el usuario de GHCR"
   [ -n "$current" ] || die "no hay imagen actual registrada"
-  pull_ref "$ref" "$actor"
+  if [ -z "$ref" ]; then
+    ref="$(previous_image)"
+  else
+    valid_ref "$ref" || die "referencia de retorno inválida"
+  fi
+  if valid_ref "$ref"; then
+    [ -n "$actor" ] || die "falta el usuario de GHCR"
+    pull_ref "$ref" "$actor"
+  else
+    local_image_available "$ref" || die "referencia de retorno inválida o ausente"
+  fi
   save_previous "$current"
   set_image_env "$ref"
   log "retorno solicitado a $ref (anterior: $current)"

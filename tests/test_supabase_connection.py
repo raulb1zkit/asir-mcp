@@ -17,6 +17,15 @@ class ConnectionTests(unittest.TestCase):
         self.assertEqual(config['password'], 'fake:password&value')
         self.assertEqual(config['project_ref'], EXPECTED_PROJECT)
 
+    def test_admin_connection_for_an_explicit_database_project_roundtrips(self):
+        project = "abcdefghijklmnopqrst"
+        uri = URI.replace(EXPECTED_PROJECT, project)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "connection.json"
+            config = parse_connection(uri, expected_project=project)
+            save_connection(config, path)
+            self.assertEqual(load_connection(path), config)
+
     def test_wrong_host_project_or_options_rejected_without_echoing_secret(self):
         for uri in [URI.replace('pooler.supabase.com', 'example.org'), URI.replace(EXPECTED_PROJECT, 'otherproject'), URI + '?sslmode=disable', URI.replace('fake%3Apassword%26value', 'fake%0Asecret')]:
             with self.subTest(uri=uri):

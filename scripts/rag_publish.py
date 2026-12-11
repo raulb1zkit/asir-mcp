@@ -211,6 +211,8 @@ def reconcile_legacy_sources(connection, manifest, data):
                             (row['subject'], row['section'], row['title'], row['filename'], row['url'], row['mime'], row['path'], sha))
                 if cur.rowcount != 1:
                     raise PublishError('legacy_source_update_missing')
+            if outdated:
+                cur.execute('SELECT asir.refresh_window_input_hashes(ARRAY(SELECT DISTINCT chunk_id FROM asir.citations WHERE source_sha256 = ANY(%s)))', (outdated,))
             # Prueba completa del estado final: nada queda desviado tras el paso.
             verify(connection, manifest)
             after = _group_hash(connection, 'sources')
@@ -234,12 +236,23 @@ def head_version(connection):
         return row['version'] if row else None
 
 
-def _physical_id(cur, kind, payload):
-    cur.execute('SELECT physical_id FROM asir.rag_rows WHERE kind=%s AND asir.rag_hash(payload)=%s', (kind, digest(payload)))
-    rows = cur.fetchall()
-    if len(rows) != 1:
+def _physical_ids(cur, kind, payloads):
+    if not payloads:
+        return {}
+    keys_by_hash = {digest(payload): key for key, payload in payloads.items()}
+    if len(keys_by_hash) != len(payloads):
         raise PublishError('delta_row_missing_or_ambiguous')
-    return rows[0]['physical_id']
+    # Hash the live projection once per kind. Return only matching IDs and
+    # digests so publication retains its exact checks without corpus egress.
+    cur.execute("""WITH hashed AS MATERIALIZED (
+        SELECT physical_id, asir.rag_hash(payload) AS hash
+        FROM asir.rag_rows WHERE kind=%s
+    ) SELECT physical_id, hash FROM hashed WHERE hash=ANY(%s)""",
+                (kind, list(keys_by_hash)))
+    rows = cur.fetchall()
+    if len(rows) != len(payloads) or {row['hash'] for row in rows} != keys_by_hash.keys():
+        raise PublishError('delta_row_missing_or_ambiguous')
+    return {keys_by_hash[row['hash']]: int(row['physical_id']) for row in rows}
 
 
 def _upsert(cur, table, key, payload, *, json_fields=()):
@@ -262,12 +275,14 @@ def _apply(cur, base, target, delta):
     old, new = base['rows'], target['rows']
     # Localizar/quitar referencias y ventanas antes de modificar sus fuentes o config.
     # Las huellas de ventana dependen de las citas: retirarlas primero.
-    for key in delta['actions']['vectors']['REMOVE'] + delta['actions']['vectors']['UPDATE_METADATA']:
-        pid = int(_physical_id(cur, 'vectors', old['vectors'][key]))
+    vector_keys = delta['actions']['vectors']['REMOVE'] + delta['actions']['vectors']['UPDATE_METADATA']
+    vector_ids = _physical_ids(cur, 'vectors', {key: old['vectors'][key] for key in vector_keys})
+    for key in vector_keys:
+        pid = vector_ids[key]
         cur.execute('DELETE FROM asir.embedding_windows WHERE id=%s', (pid,))
-    ref_ids = {}
-    for key in delta['actions']['references']['REMOVE'] + delta['actions']['references']['UPDATE_METADATA']:
-        ref_ids[key] = int(_physical_id(cur, 'references', old['references'][key]))
+    reference_keys = delta['actions']['references']['REMOVE'] + delta['actions']['references']['UPDATE_METADATA']
+    ref_ids = _physical_ids(cur, 'references', {key: old['references'][key] for key in reference_keys})
+    for key in reference_keys:
         cur.execute('DELETE FROM asir.citation_segments WHERE citation_id=%s', (ref_ids[key],))
         cur.execute('DELETE FROM asir.citations WHERE id=%s', (ref_ids[key],))
     for key in _changed(delta, 'sources'):
@@ -306,9 +321,17 @@ def _apply(cur, base, target, delta):
         # La entrada histórica dependía de la primera cita. Reordenar solo las
         # citas afectadas para preservar el prefijo probado en input_sha256.
         import hashlib
-        changed_chunks = {new['references'][k]['chunk_id'] for k in _changed(delta, 'references')}
+        changed_chunks = (
+            {new['references'][k]['chunk_id'] for k in _changed(delta, 'references')}
+            | {old['references'][k]['chunk_id'] for k in delta['actions']['references']['REMOVE']
+               if old['references'][k]['chunk_id'] in new['chunks']}
+            | {new['vectors'][k]['chunk_id'] for k in _changed(delta, 'vectors')}
+        )
+        first_vector = {}
+        for vector in new['vectors'].values():
+            first_vector.setdefault(vector['chunk_id'], vector)
         for chunk_id in sorted(changed_chunks):
-            vector = next(v for v in new['vectors'].values() if v['chunk_id'] == chunk_id)
+            vector = first_vector[chunk_id]
             text = new['chunks'][chunk_id]['text'][vector['char_start']:vector['char_end']]
             cur.execute('SELECT ci.id,ci.ordinal,s.subject,s.section,s.title FROM asir.citations ci JOIN asir.citation_sources s ON s.citation_id=ci.id WHERE ci.chunk_id=%s ORDER BY ci.ordinal', (chunk_id,))
             refs = cur.fetchall()
@@ -347,6 +370,26 @@ def _apply(cur, base, target, delta):
                 (target['version'], pipeline['schema_version'], pipeline['chunker_version'], json.dumps(pipeline['config'])))
     assignments = ','.join(k+'=%s' for k in config)
     cur.execute('UPDATE asir.embedding_metadata SET '+assignments+',corpus_sha256=%s,imported_at=now() WHERE id=1', [*config.values(), target['version']])
+    # Refrescar input_sha256 server-side para los chunks afectados (o todos si cambió el contexto).
+    if old['config']['embedding']['context'] != config['context']:
+        cur.execute('SELECT asir.refresh_window_input_hashes(NULL)')
+    else:
+        touched_sources = _changed(delta, 'sources')
+        touched_occ = _changed(delta, 'occurrences')
+        touched_chunks = (
+            set(_changed(delta, 'chunks'))
+            | {new['references'][k]['chunk_id'] for k in _changed(delta, 'references')}
+            | {old['references'][k]['chunk_id'] for k in delta['actions']['references']['REMOVE'] if old['references'][k]['chunk_id'] in new['chunks']}
+            | {new['vectors'][k]['chunk_id'] for k in _changed(delta, 'vectors')}
+        )
+        if touched_sources or touched_occ:
+            cur.execute(
+                'SELECT DISTINCT chunk_id FROM asir.citations WHERE source_sha256 = ANY(%s) OR source_key = ANY(%s)',
+                (touched_sources, touched_occ),
+            )
+            touched_chunks.update(r['chunk_id'] for r in cur.fetchall())
+        if touched_chunks:
+            cur.execute('SELECT asir.refresh_window_input_hashes(%s)', (sorted(touched_chunks),))
 
 
 def publish(connection, base, target, operation_id, *, allow_anomaly=False, fault=None):
@@ -582,6 +625,7 @@ def main():
     parser.add_argument('--base', type=Path, required=True)
     parser.add_argument('--target', type=Path, required=True)
     parser.add_argument('--database-config', type=Path)
+    parser.add_argument('--corpus-api-config', type=Path, help='Credencial privada de escritor HTTPS para deltas por Data API.')
     parser.add_argument('--operation-id')
     parser.add_argument('--execute', action='store_true')
     parser.add_argument('--allow-anomaly', action='store_true', help='Autorización explícita de cambio masivo/modelo.')
@@ -601,46 +645,64 @@ def main():
         if not args.execute:
             print(json.dumps({k: v for k, v in delta.items() if k != 'actions'}))
             return 0
-        if not args.database_config:
-            raise PublishError('database_config_required')
-        try:
-            from .supabase_db import admin_config, ingest_config, connect
-        except ImportError:
-            from supabase_db import admin_config, ingest_config, connect
-        config = (admin_config if args.install_schema else ingest_config)(args.database_config)
-        factory = lambda: connect(config, application_name='asir-rag-delta', autocommit=True)
-        if args.install_schema:
-            with factory() as conn:
-                with conn.transaction():
-                    install_schema(conn)
-            print(json.dumps({'status': 'schema_prepared'}))
-            return 0
-        if args.reconcile_legacy_sources and args.bootstrap:
-            raise PublishError('mutually_exclusive_flags')
-        if args.reconcile_legacy_sources:
-            if not (args.legacy_chunks and args.legacy_report and args.legacy_semantic and args.legacy_model):
-                raise PublishError('legacy_artifacts_required')
+        if args.corpus_api_config:
+            if args.install_schema or args.reconcile_legacy_sources or args.bootstrap:
+                raise PublishError('https_delta_publish_only')
+            if not args.operation_id:
+                raise PublishError('persisted_operation_id_required')
             try:
-                from .import_supabase import load_local
+                from .corpus_https import CorpusAPI
+                from .corpus_https_delta import HTTPSPublisher
             except ImportError:
-                from import_supabase import load_local
-            data = load_local(args.legacy_chunks, args.legacy_report, args.legacy_semantic, args.legacy_model)
-            with factory() as conn:
-                report = reconcile_legacy_sources(conn, base, data)
-            print(json.dumps(report, ensure_ascii=False))
-            return 0
-        if args.bootstrap:
-            with factory() as conn:
-                result = bootstrap(conn, base)
-            print(json.dumps({'status': 'reconciled', 'checks': result}))
-            return 0
-        if not args.operation_id:
-            raise PublishError('persisted_operation_id_required')
+                from corpus_https import CorpusAPI
+                from corpus_https_delta import HTTPSPublisher
+            publisher = HTTPSPublisher(CorpusAPI(args.corpus_api_config, 'writer'))
+            do_publish = lambda: publisher.publish(base, target, args.operation_id, allow_anomaly=args.allow_anomaly)
+            do_resolve = lambda: publisher.resolve(args.operation_id, base, target)
+        else:
+            if not args.database_config:
+                raise PublishError('database_config_required')
+            try:
+                from .supabase_db import admin_config, ingest_config, connect
+            except ImportError:
+                from supabase_db import admin_config, ingest_config, connect
+            config = (admin_config if args.install_schema else ingest_config)(args.database_config)
+            factory = lambda: connect(config, application_name='asir-rag-delta', autocommit=True)
+            if args.install_schema:
+                with factory() as conn:
+                    with conn.transaction():
+                        install_schema(conn)
+                print(json.dumps({'status': 'schema_prepared'}))
+                return 0
+            if args.reconcile_legacy_sources and args.bootstrap:
+                raise PublishError('mutually_exclusive_flags')
+            if args.reconcile_legacy_sources:
+                if not (args.legacy_chunks and args.legacy_report and args.legacy_semantic and args.legacy_model):
+                    raise PublishError('legacy_artifacts_required')
+                try:
+                    from .import_supabase import load_local
+                except ImportError:
+                    from import_supabase import load_local
+                data = load_local(args.legacy_chunks, args.legacy_report, args.legacy_semantic, args.legacy_model)
+                with factory() as conn:
+                    report = reconcile_legacy_sources(conn, base, data)
+                print(json.dumps(report, ensure_ascii=False))
+                return 0
+            if args.bootstrap:
+                with factory() as conn:
+                    result = bootstrap(conn, base)
+                print(json.dumps({'status': 'reconciled', 'checks': result}))
+                return 0
+            if not args.operation_id:
+                raise PublishError('persisted_operation_id_required')
+            def do_publish():
+                with factory() as conn:
+                    return publish(conn, base, target, args.operation_id, allow_anomaly=args.allow_anomaly)
+            do_resolve = lambda: resolve(factory, args.operation_id, base, target)
         if args.status:
             write_status(args.status, phase='applying', version=target['version'], operation_id=args.operation_id, counts=delta['counts'])
         try:
-            with factory() as conn:
-                result = publish(conn, base, target, args.operation_id, allow_anomaly=args.allow_anomaly)
+            result = do_publish()
         except PublishError as error:
             # Fallo determinista: la transacción abortó en el servidor y no hay
             # ack incierto que resolver. No se fabrica 'not_applied' ni se
@@ -651,7 +713,7 @@ def main():
         except Exception:
             # Fallo transitorio o confirmación perdida: resolver en conexión nueva.
             try:
-                result = resolve(factory, args.operation_id, base, target)
+                result = do_resolve()
             except PublishError as error:
                 reason = str(error)
                 phase = 'recovery_required' if reason == 'recovery_required' else 'failed'
@@ -668,7 +730,7 @@ def main():
                 raise PublishError('not_applied_safe_to_retry_same_operation') from None
         if result['status'] != 'unchanged':
             try:
-                result = resolve(factory, args.operation_id, base, target)
+                result = do_resolve()
             except Exception:
                 # El commit quedó registrado con su operación: la sonda de
                 # confirmación fallida no borra ese hecho ni reinventa estado.

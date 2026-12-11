@@ -83,14 +83,28 @@ def build_app():
         ["http://127.0.0.1:*", "http://localhost:*", "https://127.0.0.1:*", "https://localhost:*"],
     )
 
-    config = service_config(config_path)
+    backend = os.environ.get("ASIR_BACKEND", "postgres")
+    if backend == "https":
+        try:
+            from .corpus_https import CorpusAPI, HttpsRetriever
+        except ImportError:
+            from corpus_https import CorpusAPI, HttpsRetriever
+        api = CorpusAPI(env_path("ASIR_CORPUS_API_CONFIG", "/etc/asir/corpus-api.json"), "reader")
+        retriever_factory = lambda: HttpsRetriever(api, model_dir)
+        health_info = lambda: api.rpc("asir_corpus_read", {"op": "health", "args": {}, "expected": None})
+    elif backend == "postgres":
+        config = service_config(config_path)
+        retriever_factory = lambda: PostgresRetriever(config, model_dir)
+        health_info = lambda: check_health(config)
+    else:
+        raise MaterialError("invalid_server_backend")
     store = TokenStore(token_path)
     if not store.records:
         raise TokenConfigError("no_tokens_configured")
     settings = Settings(
         model_dir=model_dir,
         allowed_subjects=subjects,
-        backend="postgres",
+        backend=backend,
         max_pending=max_pending,
         transport="remote_http",
     )
@@ -121,7 +135,7 @@ def build_app():
     )
     server = create_server(
         settings,
-        retriever_factory=lambda: PostgresRetriever(config, model_dir),
+        retriever_factory=retriever_factory,
         token_verifier=verifier,
         auth_settings=auth,
     )
@@ -152,8 +166,8 @@ def build_app():
 
     async def health(request):
         try:
-            info = await asyncio.to_thread(check_health, config)
-            return JSONResponse({"status": "ok", "service": "asir-mcp", "backend": "postgres", **info})
+            info = await asyncio.to_thread(health_info)
+            return JSONResponse({"status": "ok", "service": "asir-mcp", "backend": backend, **info})
         except Exception:
             logging.getLogger("asir.health").warning("health check failed")
             return JSONResponse({"status": "degraded", "service": "asir-mcp"}, status_code=503)

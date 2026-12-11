@@ -13,9 +13,13 @@ import subprocess
 import tempfile
 from urllib.parse import unquote, urlsplit
 
+try:
+    from .supabase_db import EXPECTED_PROJECT, PROJECT_REF
+except ImportError:
+    from supabase_db import EXPECTED_PROJECT, PROJECT_REF
+
 ROOT = Path(__file__).resolve().parents[1]
 PRIVATE = ROOT / ".private/supabase-connection.json"
-EXPECTED_PROJECT = os.environ.get("ASIR_SUPABASE_PROJECT_REF", "your-project-ref")
 CHECK_SQL = """BEGIN READ ONLY;
 SET LOCAL statement_timeout = '10s';
 SELECT json_build_object(
@@ -29,7 +33,7 @@ COMMIT;
 """
 
 
-def parse_connection(value):
+def parse_connection(value, *, expected_project=EXPECTED_PROJECT):
     try:
         uri = urlsplit(value)
         host, user = uri.hostname or "", unquote(uri.username or "")
@@ -39,13 +43,15 @@ def parse_connection(value):
             raise ValueError
         if not re.fullmatch(r"[a-z0-9.-]+\.pooler\.supabase\.com", host):
             raise ValueError
-        if user != "postgres." + EXPECTED_PROJECT or not password or database != "postgres" or port not in {5432, 6543}:
+        if not isinstance(expected_project, str) or not PROJECT_REF.fullmatch(expected_project):
+            raise ValueError
+        if user != "postgres." + expected_project or not password or database != "postgres" or port not in {5432, 6543}:
             raise ValueError
         if any(ord(c) < 32 or ord(c) == 127 for c in user + password + database):
             raise ValueError
     except (ValueError, TypeError):
         raise ValueError("Conexión no válida para el proyecto ASIR-RAG esperado; revisa la URI y su codificación.") from None
-    return {"project_ref": EXPECTED_PROJECT, "host": host, "port": port, "user": user, "password": password, "database": database}
+    return {"project_ref": expected_project, "host": host, "port": port, "user": user, "password": password, "database": database}
 
 
 def save_connection(config, path=PRIVATE):
@@ -65,7 +71,10 @@ def load_connection(path=PRIVATE):
         config = json.load(stream)
     # Do not let modified config select arbitrary hosts or supply psql options.
     from urllib.parse import quote
-    return parse_connection(f"postgresql://{quote(config['user'], safe='')}:{quote(config['password'], safe='')}@{config['host']}:{config['port']}/{config['database']}")
+    return parse_connection(
+        f"postgresql://{quote(config['user'], safe='')}:{quote(config['password'], safe='')}@{config['host']}:{config['port']}/{config['database']}",
+        expected_project=config.get("project_ref", EXPECTED_PROJECT),
+    )
 
 
 def check_connection(config, private_dir=PRIVATE.parent):
@@ -98,17 +107,20 @@ def check_connection(config, private_dir=PRIVATE.parent):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true", help="Comprobar la conexión ya guardada sin volver a introducirla")
+    parser.add_argument("--config", type=Path, default=PRIVATE, help="Fichero privado para guardar o comprobar la conexión")
+    parser.add_argument("--project-ref", default=EXPECTED_PROJECT, help="Referencia esperada al guardar una conexión nueva")
     args = parser.parse_args()
     try:
         if args.check:
-            config = load_connection()
+            config = load_connection(args.config)
         else:
             if not os.isatty(0):
                 raise ValueError("Ejecuta este comando en tu terminal interactiva.")
-            config = parse_connection(getpass.getpass("URI PostgreSQL de ASIR-RAG (oculta): ").strip())
-            save_connection(config)
-            print("Conexión guardada en .private/supabase-connection.json con permisos 600.")
-        print(json.dumps(check_connection(config), ensure_ascii=False, indent=2))
+            config = parse_connection(getpass.getpass("URI PostgreSQL de ASIR-RAG (oculta): ").strip(),
+                                      expected_project=args.project_ref)
+            save_connection(config, args.config)
+            print("Conexión guardada con permisos 600.")
+        print(json.dumps(check_connection(config, args.config.parent), ensure_ascii=False, indent=2))
     except FileExistsError:
         parser.exit(1, "Ya hay una conexión guardada. Usa --check o elimina tú el archivo para renovarla.\n")
     except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired):

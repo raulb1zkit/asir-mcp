@@ -788,15 +788,15 @@ def prepare_delta(candidate, previous, model, resource_map_path, version_root,
 def publish_candidate(candidate, previous, model, config_path, subjects, restart, probe,
                       *, resource_map_path=None, version_root=None, status_path=None,
                       allow_anomaly=False, legacy_full_publish=False,
-                      external_resources_path=None):
+                      external_resources_path=None, corpus_api_config=None):
     if legacy_full_publish:
+        if corpus_api_config is not None:
+            raise SyncFailure('rag_https_incompatible_with_legacy_publish')
         return publish_candidate_legacy(candidate, previous, model, config_path, subjects, restart, probe)
     try:
         from .rag_publish import publish, resolve, write_status
-        from .supabase_db import ingest_config, connect
     except ImportError:
         from rag_publish import publish, resolve, write_status
-        from supabase_db import ingest_config, connect
     import uuid
     base, target, delta = prepare_delta(candidate, previous, model, resource_map_path, version_root, external_resources_path)
     if delta['blocked'] and not allow_anomaly:
@@ -810,25 +810,44 @@ def publish_candidate(candidate, previous, model, config_path, subjects, restart
     else:
         intent = {'operation_id': str(uuid.uuid4()), 'rollback_id': str(uuid.uuid4()), 'base': base['version'], 'target': target['version']}
         save_json(intent_path, intent)
-    config = ingest_config(config_path)
-    factory = lambda: connect(config, application_name='asir-sync-delta', autocommit=True)
+    if corpus_api_config is not None:
+        try:
+            from .corpus_https import CorpusAPI
+            from .corpus_https_delta import HTTPSPublisher
+        except ImportError:
+            from corpus_https import CorpusAPI
+            from corpus_https_delta import HTTPSPublisher
+        publisher = HTTPSPublisher(CorpusAPI(corpus_api_config, 'writer'))
+        check_operation = publisher.operation
+        do_publish = lambda src, dst, oid, allow: publisher.publish(src, dst, oid, allow_anomaly=allow)
+        do_resolve = lambda oid, src, dst: publisher.resolve(oid, src, dst)
+    else:
+        try:
+            from .rag_publish import operation
+            from .supabase_db import ingest_config, connect
+        except ImportError:
+            from rag_publish import operation
+            from supabase_db import ingest_config, connect
+        config = ingest_config(config_path)
+        factory = lambda: connect(config, application_name='asir-sync-delta', autocommit=True)
+        def check_operation(oid):
+            with factory() as conn:
+                return operation(conn, oid)
+        def do_publish(src, dst, oid, allow):
+            with factory() as conn:
+                return publish(conn, src, dst, oid, allow_anomaly=allow)
+        do_resolve = lambda oid, src, dst: resolve(factory, oid, src, dst)
     operation_id = intent['operation_id']
     write_status(status_path, phase='prepared', version=target['version'], operation_id=operation_id, counts=delta['counts'])
     # Una recuperación ya confirmada nunca vuelve a publicar automáticamente.
-    try:
-        from .rag_publish import operation
-    except ImportError:
-        from rag_publish import operation
-    with factory() as conn:
-        if operation(conn, intent['rollback_id']):
-            raise SyncFailure('rag_previous_attempt_reverted_review_required')
+    if check_operation(intent['rollback_id']):
+        raise SyncFailure('rag_previous_attempt_reverted_review_required')
     write_status(status_path, phase='applying', version=target['version'], operation_id=operation_id, counts=delta['counts'])
     try:
-        with factory() as conn:
-            result = publish(conn, base, target, operation_id, allow_anomaly=allow_anomaly)
+        result = do_publish(base, target, operation_id, allow_anomaly)
     except Exception:
         try:
-            result = resolve(factory, operation_id, base, target)
+            result = do_resolve(operation_id, base, target)
         except Exception:
             write_status(status_path, phase='recovery_required', version=target['version'], operation_id=operation_id)
             raise SyncFailure('rag_commit_resolution_failed') from None
@@ -838,7 +857,7 @@ def publish_candidate(candidate, previous, model, config_path, subjects, restart
     if result['status'] == 'unchanged':
         write_status(status_path, phase='published', version=base['version'], counts=delta['counts'], published_version=base['version'])
         return base['version']
-    resolve(factory, operation_id, base, target)
+    do_resolve(operation_id, base, target)
     write_status(status_path, phase='committed_pending_probe', version=target['version'], operation_id=operation_id, counts=delta['counts'])
     try:
         restart()
@@ -846,12 +865,11 @@ def publish_candidate(candidate, previous, model, config_path, subjects, restart
     except Exception:
         try:
             try:
-                with factory() as conn:
-                    publish(conn, target, base, intent['rollback_id'], allow_anomaly=True)
+                do_publish(target, base, intent['rollback_id'], True)
             except Exception:
-                if resolve(factory, intent['rollback_id'], target, base)['status'] == 'not_applied':
+                if do_resolve(intent['rollback_id'], target, base)['status'] == 'not_applied':
                     raise SyncFailure('rag_inverse_not_applied')
-            resolve(factory, intent['rollback_id'], target, base)
+            do_resolve(intent['rollback_id'], target, base)
             restart()
         except Exception:
             write_status(status_path, phase='recovery_required', version=target['version'], operation_id=operation_id)
@@ -1128,6 +1146,7 @@ def main():
     parser.add_argument("--model", type=Path, default=ROOT / "data/models/multilingual-e5-small")
     parser.add_argument("--tessdata", type=Path, default=ROOT / "data/aso/tools/tessdata")
     parser.add_argument("--database-config", type=Path, default=ROOT / ".private/asir-ingest-connection.json")
+    parser.add_argument("--corpus-api-config", type=Path, help="Credencial privada de escritor HTTPS (TLS híbrido ML-KEM obligatorio) para publicar deltas por Data API.")
     parser.add_argument("--old-database", type=Path)
     parser.add_argument("--old-index", type=Path)
     parser.add_argument("--execute", action="store_true", help="Descarga y construye; por defecto solo muestra el plan.")
@@ -1266,7 +1285,7 @@ def main():
                             raise SyncFailure("mcp_restart_failed")
                     def probe():
                         asyncio.run(smoke_remote(args.probe_url, args.probe_token_file, [c.subject for c in courses], (checked_report(chunks / "report.json")["output_sha256"] if args.legacy_full_publish else status["verification"]["target"])))
-                    status["corpus_sha256"] = publish_candidate(run_root, rollback_candidate, args.model, args.database_config, [c.subject for c in courses], restart, probe, resource_map_path=args.rag_resource_map, version_root=args.state_dir / "versioning", status_path=args.state_dir / "rag-status.json", allow_anomaly=args.rag_allow_anomaly, legacy_full_publish=args.legacy_full_publish, external_resources_path=args.rag_external_resources)
+                    status["corpus_sha256"] = publish_candidate(run_root, rollback_candidate, args.model, args.database_config, [c.subject for c in courses], restart, probe, resource_map_path=args.rag_resource_map, version_root=args.state_dir / "versioning", status_path=args.state_dir / "rag-status.json", allow_anomaly=args.rag_allow_anomaly, legacy_full_publish=args.legacy_full_publish, external_resources_path=args.rag_external_resources, corpus_api_config=args.corpus_api_config)
                     if not args.legacy_full_publish:
                         status["rag_version"] = status["corpus_sha256"]
                         status["rag_manifest_path"] = str((args.state_dir / "versioning" / status["rag_version"] / "manifest.json").resolve())

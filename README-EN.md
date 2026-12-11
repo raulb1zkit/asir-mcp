@@ -40,6 +40,8 @@ to a compatible client. Signing in with Google or accepting the consent screen
 does not automatically grant access: the owner must approve the account. MCP
 clients vary in their support for OAuth and remote connectors.
 
+The [hybrid TLS guide](docs/tls-hibrido.md) (Spanish) describes the origin policy, the optional HTTPS corpus backend, and the tests for each hop.
+
 ## Running the tests
 
 Python 3.12 or later and Node.js are required for the consent-page test. Pinned

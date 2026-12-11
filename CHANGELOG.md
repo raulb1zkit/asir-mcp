@@ -4,6 +4,14 @@ Todas las capacidades notables del código en este repositorio. El detalle
 operativo y el historial de decisiones del proyecto se conservan en el
 repositorio privado.
 
+## Cambios de diciembre de 2026
+
+- TLS híbrido obligatorio en el origen del MCP y de la landing, con ejemplos de Caddy y Cloudflare.
+- Backend HTTPS opcional para lecturas y deltas del corpus, con identidades separadas, checks en PostgreSQL y pruebas sintéticas. La activación en el corpus real sigue pendiente.
+- Recuperación del despliegue del MCP desde una imagen local previamente registrada.
+
+Consulta la [guía de TLS híbrido](docs/tls-hibrido.md).
+
 ## Capacidades vigentes
 
 - **Servidor MCP** (stdio y HTTP) con búsqueda híbrida (léxica + semántica)

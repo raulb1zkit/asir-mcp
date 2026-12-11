@@ -17,6 +17,8 @@ datos privados; la CI comprueba estáticamente esas propiedades.
 - `deploy/docker/compose.pgci.yaml`: PostgreSQL con pgvector y TLS que imita el
   endpoint del pooler (alias de red); sin corpus real ni credenciales reales.
 
+El helper también puede restaurar una imagen local disponible registrada por el despliegue anterior. La [guía de TLS híbrido](tls-hibrido.md) documenta la ruta HTTPS opcional desde la imagen y el sincronizador.
+
 ## CI pública (`.github/workflows/ci.yml`)
 
 La CI no usa corpus real, ni claves de Supabase o Moodle:

@@ -197,8 +197,10 @@ def create_schema(connection, *, grant_reader=True):
               char_end integer NOT NULL CHECK (char_end > char_start),
               tokens integer NOT NULL CHECK (tokens > 0),
               embedding extensions.vector(384) NOT NULL,
+              input_sha256 text CHECK (input_sha256 IS NULL OR input_sha256 ~ '^[0-9a-f]{64}$'),
               UNIQUE (chunk_id, ordinal)
             );
+            ALTER TABLE asir.embedding_windows ADD COLUMN IF NOT EXISTS input_sha256 text;
             CREATE INDEX IF NOT EXISTS chunks_search_vector_idx ON asir.chunks USING gin (search_vector);
             CREATE INDEX IF NOT EXISTS sources_filter_idx ON asir.sources (subject, section);
             CREATE INDEX IF NOT EXISTS citations_chunk_method_idx ON asir.citations (chunk_id, method);

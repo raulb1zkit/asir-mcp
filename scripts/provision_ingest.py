@@ -19,7 +19,12 @@ TABLES = ("corpus", "embedding_metadata", "sources", "chunks", "citations", "cit
 # nada más se acepta como privilegio de escritura, y nunca en el esquema de ensayo.
 VERSION_TABLES = {"asir": ("rag_head", "rag_operations")}
 VERSION_PRIVILEGES = {"asir.rag_head": ("SELECT", "INSERT", "UPDATE"), "asir.rag_operations": ("SELECT", "INSERT")}
-VERSION_FUNCTIONS = ("asir.rag_hash(jsonb)", "asir.rag_canonical(jsonb)")
+VERSION_FUNCTIONS = (
+    "asir.rag_hash(jsonb)",
+    "asir.rag_canonical(jsonb)",
+    "asir.window_input_sha256(text,integer,integer)",
+    "asir.refresh_window_input_hashes(text[])",
+)
 OUTPUT = ROOT / ".private/asir-ingest-connection.json"
 
 

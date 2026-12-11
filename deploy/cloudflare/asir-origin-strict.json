@@ -1,0 +1,10 @@
+{
+  "ref": "asir_origin_strict",
+  "description": "Verify TLS certificates on the MCP-ASIR origins",
+  "expression": "(http.host in {\"mcp.example.org\" \"asir.example.org\"})",
+  "action": "set_config",
+  "action_parameters": {
+    "ssl": "strict"
+  },
+  "enabled": true
+}
